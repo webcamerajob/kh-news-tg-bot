@@ -24,7 +24,18 @@ from bs4 import BeautifulSoup
 # Для парсинга
 from curl_cffi import requests as cffi_requests
 
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+BASE_DIR = Path(__file__).resolve().parent
+ENV_PATH = BASE_DIR / ".env"
+
+if load_dotenv is not None and ENV_PATH.exists():
+    load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 # --- КОНФИГУРАЦИЯ ---
 OUTPUT_DIR = Path("articles")
@@ -42,9 +53,34 @@ AI_MODELS = [
     "openrouter/free",  # авто-роутер: сам подберёт живую free-модель, не протухает
 ]
 
-# Константы прокси и каналов
+# Константы прокси, кук и каналов
+CF_COOKIE = os.getenv("CF_COOKIE", "").strip()
+CF_USER_AGENT = os.getenv("CF_USER_AGENT", "").strip()
 EGRESS_PROXY = os.getenv("EGRESS_PROXY", "").strip()
 WARP_PROXY = os.getenv("WARP_PROXY", "").strip()
+
+
+def _parse_cookie_header(cookie_str: str) -> Dict[str, str]:
+    jar: Dict[str, str] = {}
+    for part in cookie_str.split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            jar[k.strip()] = v.strip()
+    return jar
+
+
+def _make_session(proxy: str = "") -> Any:
+    kwargs: Dict[str, Any] = {
+        "impersonate": "chrome124",
+    }
+    if CF_USER_AGENT:
+        kwargs["headers"] = {"User-Agent": CF_USER_AGENT}
+    if CF_COOKIE:
+        kwargs["cookies"] = _parse_cookie_header(CF_COOKIE)
+    if proxy:
+        kwargs["proxies"] = {"http": proxy, "https": proxy}
+    return cffi_requests.Session(**kwargs)
 
 
 def build_sessions() -> List[Tuple[str, Any]]:
@@ -52,28 +88,12 @@ def build_sessions() -> List[Tuple[str, Any]]:
     channels: List[Tuple[str, Any]] = []
 
     if EGRESS_PROXY:
-        channels.append((
-            "EGRESS_PROXY",
-            cffi_requests.Session(
-                impersonate="chrome124",
-                proxies={"http": EGRESS_PROXY, "https": EGRESS_PROXY},
-            ),
-        ))
+        channels.append(("EGRESS_PROXY", _make_session(EGRESS_PROXY)))
 
     if WARP_PROXY:
-        channels.append((
-            "WARP",
-            cffi_requests.Session(
-                impersonate="chrome124",
-                proxies={"http": WARP_PROXY, "https": WARP_PROXY},
-            ),
-        ))
+        channels.append(("WARP", _make_session(WARP_PROXY)))
 
-    channels.append((
-        "DIRECT",
-        cffi_requests.Session(impersonate="chrome124"),
-    ))
-
+    channels.append(("DIRECT", _make_session("")))
     return channels
 
 
