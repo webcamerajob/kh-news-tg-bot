@@ -683,8 +683,44 @@ def _build_site_root(base_url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+_JUNK_URL_PARTS = (
+    "/category/",
+    "/tag/",
+    "/author/",
+    "/page/",
+    "/wp-content/",
+    "/wp-json/",
+    "/tv/",
+    "/khmer-times-tv",
+    "/announcements",
+    "/announcement",
+    "/properties",
+    "/property",
+    "/real-estate",
+    "/classifieds",
+    "/jobs",
+    "/events",
+    "/privacy",
+    "/terms",
+    "/contact",
+    "/about",
+)
+
+_JUNK_TITLE_PHRASES = (
+    "khmer times tv",
+    "announcements",
+    "announcement",
+    "properties for sale",
+    "properties for rent",
+    "for sale and rent",
+    "classifieds",
+    "subscribe",
+    "advertise",
+)
+
+
 def _fetch_posts_from_category_html(base_url: str, slug: str, limit: int) -> Optional[List[Dict]]:
-    """Резервный сбор списка постов со страницы категории HTML, если /wp-json/ даёт 403."""
+    """Резервный сбор списка постов со страницы категории HTML, если /wp-json/ даёт 403/429."""
     cat_url = _build_category_url(base_url, slug)
     site_root = _build_site_root(base_url)
     logging.info(f"🌐 Пробуем собрать список постов из HTML категории: {cat_url}")
@@ -693,32 +729,64 @@ def _fetch_posts_from_category_html(base_url: str, slug: str, limit: int) -> Opt
         return None
 
     soup = BeautifulSoup(resp.text, "html.parser")
+
+    # Ищем внутри основного контента, чтобы не цеплять хедер/футер/сайдбары
+    containers = soup.select(
+        "main, "
+        "div.td-ss-main-content, "
+        "div.tdb_loop, "
+        "div.td-category-grid, "
+        "section.category-posts, "
+        "div#content"
+    )
+    search_roots = containers if containers else [soup]
+
     posts: List[Dict] = []
     seen_links: Set[str] = set()
 
-    for a in soup.find_all("a", href=True):
-        href = urlparse.urljoin(site_root + "/", a["href"].split("#")[0])
-        if not href.startswith(site_root + "/"):
-            continue
-        if any(bad in href for bad in ("/category/", "/tag/", "/author/", "/page/", "/wp-content/", "/wp-json/")):
-            continue
-        path = urlparse.urlparse(href).path.strip("/")
-        if not path or "/" in path:
-            continue
-        title_txt = sanitize_text(a.get_text(" ", strip=True))
-        if len(title_txt) < 12 or href in seen_links:
-            continue
+    for root in search_roots:
+        for a in root.find_all("a", href=True):
+            raw_href = a["href"].split("#")[0].strip()
+            if not raw_href or raw_href.startswith(("mailto:", "tel:", "javascript:")):
+                continue
 
-        seen_links.add(href)
-        slug_part = path.split("/")[-1]
-        synthetic_id = hashlib.md5(href.encode("utf-8")).hexdigest()[:8]
-        posts.append({
-            "id": synthetic_id,
-            "slug": slug_part,
-            "link": href,
-            "title": {"rendered": title_txt},
-            "date": None,
-        })
+            href = urlparse.urljoin(site_root + "/", raw_href)
+            if not href.startswith(site_root + "/"):
+                continue
+
+            href_lower = href.lower()
+            if any(bad in href_lower for bad in _JUNK_URL_PARTS):
+                continue
+
+            path = urlparse.urlparse(href).path.strip("/")
+            # У статей Khmer Times обычно плоский слаг или 1-2 сегмента без служебных разделов
+            if not path or path.count("/") > 1:
+                continue
+
+            # Отбрасываем ссылки внутри навигации/меню/пагинации
+            if a.find_parent(["nav", "header", "footer", "aside"]):
+                continue
+
+            title_txt = sanitize_text(a.get_text(" ", strip=True))
+            title_lower = title_txt.lower()
+
+            if len(title_txt) < 18 or href in seen_links:
+                continue
+            if any(phrase in title_lower for phrase in _JUNK_TITLE_PHRASES):
+                continue
+
+            seen_links.add(href)
+            slug_part = path.split("/")[-1]
+            synthetic_id = hashlib.md5(href.encode("utf-8")).hexdigest()[:8]
+            posts.append({
+                "id": synthetic_id,
+                "slug": slug_part,
+                "link": href,
+                "title": {"rendered": title_txt},
+                "date": None,
+            })
+            if len(posts) >= limit:
+                break
         if len(posts) >= limit:
             break
 
