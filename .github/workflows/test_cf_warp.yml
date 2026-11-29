@@ -1,0 +1,73 @@
+name: Test KHTimes CF + WARP
+
+on:
+  workflow_dispatch: # Ручной запуск из вкладки Actions для теста
+
+jobs:
+  test-bypass:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Cloudflare WARP & Xvfb deps
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2
+
+      - name: Connect Cloudflare WARP
+        run: |
+          sudo systemctl start warp-svc
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos mode warp
+          warp-cli --accept-tos connect
+          for i in $(seq 1 15); do
+            if warp-cli --accept-tos status | grep -q "Connected"; then
+              echo "✅ WARP Connected"
+              break
+            fi
+            sleep 2
+          done
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E "ip=|warp="
+
+      - name: Install Python packages & Chromium
+        run: |
+          pip install --upgrade pip
+          pip install patchright curl_cffi beautifulsoup4 python-dotenv requests
+          patchright install chromium
+
+      - name: Create .env from Secrets
+        run: |
+          cat << 'EOF' > .env
+          TELEGRAM_TOKEN=${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHANNEL=${{ secrets.TELEGRAM_CHANNEL }}
+          CF_COOKIE=${{ secrets.CF_COOKIE }}
+          CF_USER_AGENT=${{ secrets.CF_USER_AGENT }}
+          EOF
+
+      - name: Run test cycle (main -> refresh_cf if blocked -> main)
+        run: |
+          set +e
+          python -u main.py
+          EXIT_CODE=$?
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ Прямой запрос не прошёл, обновляем cookies через Patchright + Xvfb..."
+            xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u refresh_cf.py
+            REFRESH_CODE=$?
+            if [ $REFRESH_CODE -eq 0 ]; then
+              echo "✅ Cookies обновлены, повторяем main.py..."
+              python -u main.py
+            else
+              echo "❌ refresh_cf.py не смог пройти проверку"
+              exit 1
+            fi
+          fi
