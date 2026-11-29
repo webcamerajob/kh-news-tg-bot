@@ -770,7 +770,7 @@ def _fetch_posts_from_category_html(base_url: str, slug: str, limit: int) -> Opt
     cat_url = _build_category_url(base_url, slug)
     site_root = _build_site_root(base_url)
     logging.info(f"🌐 Пробуем собрать список постов из HTML категории: {cat_url}")
-    resp, ch = smart_get(cat_url, timeout=30, expect_json=False)
+    resp, ch = smart_get(cat_url, timeout=25, expect_json=False, retries_on_block=0)
     if resp is None or resp.status_code != 200 or not resp.text:
         return None
 
@@ -845,27 +845,25 @@ def _fetch_posts_from_category_html(base_url: str, slug: str, limit: int) -> Opt
 def fetch_posts_light(url: str, cid: int, limit: int, slug: str = "national") -> Optional[List[Dict]]:
     """
     Список постов при успехе; [] если API ответил пусто/ошибкой;
-    None если не пробились (Cloudflare) — сигнал воркфлоу взять свежий раннер.
+    None если не пробились (Cloudflare) — сигнал воркфлоу обновить cookies через refresh_cf.py.
     """
     site_root = _build_site_root(url)
     params = {"categories": cid, "per_page": limit, "_embed": "1"}
     endpoint = f"{site_root}/wp-json/wp/v2/posts"
 
-    for attempt in range(1, 3):
-        logging.info(f"📥 Скачиваем список статей (Попытка {attempt}/2)...")
-        resp, ch = smart_get(endpoint, params=params, timeout=45, expect_json=True)
-        if resp is not None:
-            try:
-                data = resp.json()
-                if isinstance(data, list):
-                    logging.info(f"✅ Список получен через [{ch}] ({len(data)} шт.)")
-                    return data
-                if isinstance(data, dict) and "code" in data:
-                    logging.error(f"❌ WP API Error: {data.get('message')}")
-                    return []
-            except Exception as e:
-                logging.warning(f"⚠️ Ошибка JSON через [{ch}]: {e}")
-        time.sleep(2)
+    logging.info("📥 Быстрая проверка списка статей...")
+    resp, ch = smart_get(endpoint, params=params, timeout=30, expect_json=True, retries_on_block=0)
+    if resp is not None:
+        try:
+            data = resp.json()
+            if isinstance(data, list):
+                logging.info(f"✅ Список получен через [{ch}] ({len(data)} шт.)")
+                return data
+            if isinstance(data, dict) and "code" in data:
+                logging.error(f"❌ WP API Error: {data.get('message')}")
+                return []
+        except Exception as e:
+            logging.warning(f"⚠️ Ошибка JSON через [{ch}]: {e}")
 
     html_posts = _fetch_posts_from_category_html(url, slug, limit)
     if html_posts:
