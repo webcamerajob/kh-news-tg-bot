@@ -1,6 +1,9 @@
 beautifulsoup4
 curl_cffi
-translators
+requests
 psutil
 moviepy==1.0.3
+imageio
+imageio-ffmpeg
 yt-dlp
+patchright
