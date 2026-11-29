@@ -1,7 +1,7 @@
 name: Test KHTimes CF + WARP
 
 on:
-  workflow_dispatch: # Ручной запуск из вкладки Actions для теста
+  workflow_dispatch:
 
 jobs:
   test-bypass:
@@ -16,12 +16,16 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install Cloudflare WARP & Xvfb deps
+      - name: Install Cloudflare WARP & Xvfb
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          CODENAME=$(lsb_release -cs)
+          if ! curl -fsI "https://pkg.cloudflareclient.com/dists/$CODENAME/Release" >/dev/null 2>&1; then
+            CODENAME="jammy"
+          fi
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $CODENAME main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           sudo apt-get update
-          sudo apt-get install -y cloudflare-warp xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2
+          sudo apt-get install -y cloudflare-warp xvfb
 
       - name: Connect Cloudflare WARP
         run: |
@@ -43,6 +47,7 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install patchright curl_cffi beautifulsoup4 python-dotenv requests
+          patchright install-deps chromium
           patchright install chromium
 
       - name: Create .env from Secrets
