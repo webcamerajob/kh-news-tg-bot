@@ -4,6 +4,7 @@ import argparse
 import logging
 import json
 import hashlib
+import socket
 import time
 import re
 import os
@@ -60,6 +61,21 @@ EGRESS_PROXY = os.getenv("EGRESS_PROXY", "").strip()
 WARP_PROXY = os.getenv("WARP_PROXY", "").strip()
 
 
+def _detect_default_warp_proxy() -> str:
+    if WARP_PROXY:
+        return WARP_PROXY
+    if EGRESS_PROXY:
+        return ""
+    try:
+        with socket.create_connection(("127.0.0.1", 40000), timeout=0.5):
+            return "socks5h://127.0.0.1:40000"
+    except OSError:
+        return ""
+
+
+ACTIVE_WARP_PROXY = _detect_default_warp_proxy()
+
+
 def _parse_cookie_header(cookie_str: str) -> Dict[str, str]:
     jar: Dict[str, str] = {}
     for part in cookie_str.split(";"):
@@ -90,8 +106,8 @@ def build_sessions() -> List[Tuple[str, Any]]:
     if EGRESS_PROXY:
         channels.append(("EGRESS_PROXY", _make_session(EGRESS_PROXY)))
 
-    if WARP_PROXY:
-        channels.append(("WARP", _make_session(WARP_PROXY)))
+    if ACTIVE_WARP_PROXY:
+        channels.append(("WARP", _make_session(ACTIVE_WARP_PROXY)))
 
     channels.append(("DIRECT", _make_session("")))
     return channels
@@ -100,6 +116,12 @@ def build_sessions() -> List[Tuple[str, Any]]:
 SCRAPER_CHANNELS = build_sessions()
 SCRAPER = SCRAPER_CHANNELS[0][1]
 TRANSLATE_SESSION = cffi_requests.Session(impersonate="chrome124")
+
+
+def _rebuild_scraper_channels():
+    global SCRAPER_CHANNELS, SCRAPER
+    SCRAPER_CHANNELS = build_sessions()
+    SCRAPER = SCRAPER_CHANNELS[0][1]
 
 
 def is_cf_block(resp: Any) -> bool:
@@ -124,23 +146,32 @@ def smart_get(
     params: Optional[Dict[str, Any]] = None,
     timeout: int = 30,
     expect_json: bool = False,
+    retries_on_block: int = 1,
 ) -> Tuple[Any, Optional[str]]:
-    """Пробует каналы по очереди (EGRESS_PROXY -> WARP -> DIRECT)."""
-    for name, sess in SCRAPER_CHANNELS:
-        try:
-            resp = sess.get(url, params=params, timeout=timeout)
-            if is_cf_block(resp):
-                logging.warning(f"⚠️ [{name}] Блок/челлендж ({resp.status_code}) на {url}")
-                continue
-            if expect_json:
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                txt = (resp.text or "").lstrip()
-                if "json" not in ctype and not txt.startswith(("{", "[")):
-                    logging.warning(f"⚠️ [{name}] Ожидали JSON, пришёл не-JSON на {url}")
+    """Пробует каналы по очереди с ретраем при блоке/ошибке сети."""
+    for attempt in range(retries_on_block + 1):
+        for name, sess in SCRAPER_CHANNELS:
+            try:
+                resp = sess.get(url, params=params, timeout=timeout)
+                if is_cf_block(resp):
+                    status = resp.status_code if resp is not None else "unknown"
+                    logging.warning(f"⚠️ [{name}] Блок/челлендж ({status}) на {url}")
                     continue
-            return resp, name
-        except Exception as e:
-            logging.warning(f"⚠️ [{name}] Ошибка запроса к {url}: {e}")
+                if expect_json:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    txt = (resp.text or "").lstrip()
+                    if "json" not in ctype and not txt.startswith(("{", "[")):
+                        logging.warning(f"⚠️ [{name}] Ожидали JSON, пришёл не-JSON на {url}")
+                        continue
+                return resp, name
+            except Exception as e:
+                logging.warning(f"⚠️ [{name}] Ошибка запроса к {url}: {e}")
+
+        if attempt < retries_on_block:
+            backoff = BASE_DELAY * (2 ** attempt) + random.uniform(0.3, 1.2)
+            logging.info(f"⏳ Повтор запроса через {backoff:.1f}с...")
+            time.sleep(backoff)
+
     return None, None
 
 
@@ -183,7 +214,7 @@ def rotate_warp(hard: bool = False):
                 run_warp_cmd(["registration", "delete"])
                 time.sleep(2)
                 run_warp_cmd(["registration", "new"])
-                if WARP_PROXY:
+                if ACTIVE_WARP_PROXY:
                     run_warp_cmd(["mode", "proxy"])
                     run_warp_cmd(["proxy", "port", "40000"])
                 else:
@@ -278,7 +309,7 @@ def strip_ai_chatter(text: str) -> str:
     text = text.strip()
 
     text = re.sub(
-        r'^\s*(?:\*\*|\*|#)*\s*(?:Here is|Here\'s|Edited story|Summary|Final text|Edited text|Note|Response)[:\s\*\#\-\=]*',
+        r'^\s*(?:\*\*|\*|#)*\s*(?:Here is|Here\x27s|Edited story|Summary|Final text|Edited text|Note|Response)[:\s\*\#\-\=]*',
         '',
         text,
         flags=re.IGNORECASE,
@@ -485,7 +516,7 @@ def save_image(url, folder):
     url_hash = hashlib.md5(url.encode()).hexdigest()[:10]
     orig_fn = url.rsplit('/', 1)[-1].split('?', 1)[0]
     if '.' in orig_fn:
-        ext = orig_fn.split('.')[-1].lower()
+        ext = orig_fn.rsplit('.', 1)[-1].lower()
     else:
         ext = 'jpg'
     if len(ext) > 4 and ext not in ['mp4', 'mov', 'm4v']:
@@ -525,7 +556,7 @@ def get_video_duration(video_path: Path) -> float:
 
 def download_youtube_via_loader_to(video_url, output_path):
     max_attempts = 3
-    proxy_to_use = EGRESS_PROXY or WARP_PROXY or None
+    proxy_to_use = EGRESS_PROXY or ACTIVE_WARP_PROXY or None
 
     for attempt in range(1, max_attempts + 1):
         try:
@@ -567,7 +598,7 @@ def download_via_loader_to(video_url, output_path):
         'no_warnings': True,
         'noplaylist': True,
     }
-    proxy_to_use = EGRESS_PROXY or WARP_PROXY
+    proxy_to_use = EGRESS_PROXY or ACTIVE_WARP_PROXY
     if proxy_to_use:
         ydl_opts['proxy'] = proxy_to_use
 
@@ -829,20 +860,32 @@ def fetch_posts_light(url: str, cid: int, limit: int, slug: str = "national") ->
     return None
 
 
-def fetch_single_post_full(url: str, aid: str) -> Optional[Dict]:
+def fetch_single_post_full(url: str, aid: str, consecutive_blocks: int = 0) -> Tuple[Optional[Dict], int]:
     if not str(aid).isdigit():
-        return None
+        return None, consecutive_blocks
     site_root = _build_site_root(url)
     endpoint = f"{site_root}/wp-json/wp/v2/posts/{aid}?_embed"
-    resp, ch = smart_get(endpoint, timeout=60, expect_json=True)
-    if resp is None:
-        logging.error(f"❌ Не удалось загрузить детали ID={aid} (блок/ошибка сети).")
-        return None
-    try:
-        return resp.json()
-    except Exception as e:
-        logging.error(f"❌ Ошибка JSON для ID={aid} [{ch}]: {e}")
-        return None
+
+    for attempt in range(2):
+        resp, ch = smart_get(endpoint, timeout=60, expect_json=True, retries_on_block=1)
+        if resp is not None:
+            try:
+                return resp.json(), 0
+            except Exception as e:
+                logging.error(f"❌ Ошибка JSON для ID={aid} [{ch}]: {e}")
+                return None, consecutive_blocks
+
+        consecutive_blocks += 1
+        if attempt == 0 and consecutive_blocks >= 2 and not EGRESS_PROXY:
+            logging.warning(f"⚠️ Серия блоков ({consecutive_blocks}) на деталях ID={aid} — ротируем WARP...")
+            rotate_warp(hard=False)
+            _rebuild_scraper_channels()
+            time.sleep(2)
+            continue
+        break
+
+    logging.error(f"❌ Не удалось загрузить детали ID={aid} (блок/ошибка сети).")
+    return None, consecutive_blocks
 
 
 def parse_and_save(post, lang, stopwords, watermark_img_path: Optional[Path] = None):
@@ -1138,6 +1181,7 @@ def main():
 
         new_metas = []
         count = 0
+        consecutive_detail_blocks = 0
 
         for p_short in posts_light:
             if count >= args.limit:
@@ -1148,10 +1192,14 @@ def main():
                 continue
 
             logging.info(f"🆕 Найдена новая статья ID={aid}. Загружаем детали...")
-            time.sleep(10)
+            time.sleep(random.uniform(8.0, 12.0))
 
-            full_post = fetch_single_post_full(args.base_url, aid) or p_short
-            if meta := parse_and_save(full_post, args.lang, stop, watermark_path):
+            full_post, consecutive_detail_blocks = fetch_single_post_full(
+                args.base_url,
+                aid,
+                consecutive_blocks=consecutive_detail_blocks,
+            )
+            if meta := parse_and_save(full_post or p_short, args.lang, stop, watermark_path):
                 new_metas.append(meta)
                 count += 1
 
