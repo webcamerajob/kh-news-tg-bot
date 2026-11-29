@@ -43,11 +43,24 @@ jobs:
           done
           curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E "ip=|warp="
 
+      - name: Cache pip & Patchright Chromium
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/ms-playwright
+          key: ${{ runner.os }}-py311-cf-${{ hashFiles('requirements-parser.txt') }}-patchright-1.64.4
+          restore-keys: |
+            ${{ runner.os }}-py311-cf-${{ hashFiles('requirements-parser.txt') }}-
+            ${{ runner.os }}-py311-cf-
+
       - name: Install Python packages & Chromium
         run: |
-          pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install patchright curl_cffi beautifulsoup4 python-dotenv requests yt-dlp Pillow
+          python -m pip install --upgrade pip
+          if [ -f requirements-parser.txt ]; then
+            pip install -r requirements-parser.txt
+          fi
+          pip install patchright==1.64.4 python-dotenv requests
           patchright install-deps chromium
           patchright install chromium
 
