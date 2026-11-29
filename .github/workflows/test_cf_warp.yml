@@ -98,3 +98,35 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Run pipeline (main -> refresh_cf if blocked -> main -> poster)
+        run: |
+          set +e
+          LOG_FILE="run_main.log"
+          PARSER_CMD="python -u main.py --base-url https://www.khmertimeskh.com/category/national/ -n 3 -l ru"
+
+          $PARSER_CMD 2>&1 | tee "$LOG_FILE"
+          EXIT_CODE=$?
+
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ Прямой запрос не прошёл, обновляем cookies через Patchright + Xvfb..."
+            xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u refresh_cf.py
+            REFRESH_CODE=$?
+            if [ $REFRESH_CODE -eq 0 ]; then
+              echo "✅ Cookies обновлены, повторяем main.py..."
+              : > "$LOG_FILE"
+              $PARSER_CMD 2>&1 | tee "$LOG_FILE"
+              EXIT_CODE=$?
+            else
+              echo "❌ refresh_cf.py не смог пройти проверку"
+              exit 1
+            fi
+          fi
+
+          if [ $EXIT_CODE -eq 0 ] && grep -q "NEW_ARTICLES_STATUS:true" "$LOG_FILE"; then
+            echo "📣 Новые статьи готовы — запускаем poster.py..."
+            python -u poster.py --parsed-dir articles --state-file articles/posted.json -n 3
+            exit $?
+          fi
+
+          exit $EXIT_CODE
