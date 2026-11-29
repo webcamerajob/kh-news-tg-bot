@@ -49,9 +49,9 @@ jobs:
           path: |
             ~/.cache/pip
             ~/.cache/ms-playwright
-          key: ${{ runner.os }}-py311-cf-${{ hashFiles('requirements-parser.txt') }}-patchright-1.64.4
+          key: ${{ runner.os }}-py311-cf-${{ hashFiles('requirements-parser.txt', 'requirements-poster.txt') }}-patchright-1.64.4
           restore-keys: |
-            ${{ runner.os }}-py311-cf-${{ hashFiles('requirements-parser.txt') }}-
+            ${{ runner.os }}-py311-cf-${{ hashFiles('requirements-parser.txt', 'requirements-poster.txt') }}-
             ${{ runner.os }}-py311-cf-
 
       - name: Install Python packages & Chromium
@@ -59,6 +59,9 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements-parser.txt ]; then
             pip install -r requirements-parser.txt
+          fi
+          if [ -f requirements-poster.txt ]; then
+            pip install -r requirements-poster.txt
           fi
           pip install patchright==1.64.4 python-dotenv requests
           patchright install-deps chromium
@@ -77,27 +80,6 @@ jobs:
           FB_ACCESS_TOKEN=${{ secrets.FB_ACCESS_TOKEN }}
           WATERMARK_ENABLED=true
           EOF
-
-      - name: Run test cycle (main -> refresh_cf if blocked -> main)
-        run: |
-          set +e
-          PARSER_CMD="python -u main.py --base-url https://www.khmertimeskh.com/category/national/ -n 3 -l ru"
-
-          $PARSER_CMD
-          EXIT_CODE=$?
-          if [ $EXIT_CODE -ne 0 ]; then
-            echo "⚠️ Прямой запрос не прошёл, обновляем cookies через Patchright + Xvfb..."
-            xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u refresh_cf.py
-            REFRESH_CODE=$?
-            if [ $REFRESH_CODE -eq 0 ]; then
-              echo "✅ Cookies обновлены, повторяем main.py..."
-              $PARSER_CMD
-              exit $?
-            else
-              echo "❌ refresh_cf.py не смог пройти проверку"
-              exit 1
-            fi
-          fi
 
       - name: Run pipeline (main -> refresh_cf if blocked -> main -> poster)
         run: |
