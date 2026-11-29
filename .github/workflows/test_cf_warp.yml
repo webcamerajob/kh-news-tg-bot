@@ -240,9 +240,3 @@ jobs:
           name: fetch-done
           path: _done/done.txt
           retention-days: 1
-```[cite: 1, 2]
-
-### Небольшой нюанс перед запуском
-В шаге `Install requirements` установка `patchright` + `chromium` запускается только если в репозитории есть `refresh_cf.py`[cite: 1, 2]. Если `refresh_cf.py` у тебя лежит в корне репозитория, всё подхватится автоматически; если в какой-то подпапке — поправь путь `[ -f refresh_cf.py ]`.
-
-Хочешь теперь прогнать этот workflow через `workflow_dispatch` и посмотреть полный лог вместе с `poster.py` и коммитом `posted.json`?
