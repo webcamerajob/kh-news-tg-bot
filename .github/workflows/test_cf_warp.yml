@@ -81,7 +81,9 @@ jobs:
       - name: Run test cycle (main -> refresh_cf if blocked -> main)
         run: |
           set +e
-          python -u main.py
+          PARSER_CMD="python -u main.py --base-url https://www.khmertimeskh.com/category/national/ -n 3 -l ru"
+
+          $PARSER_CMD
           EXIT_CODE=$?
           if [ $EXIT_CODE -ne 0 ]; then
             echo "⚠️ Прямой запрос не прошёл, обновляем cookies через Patchright + Xvfb..."
@@ -89,7 +91,8 @@ jobs:
             REFRESH_CODE=$?
             if [ $REFRESH_CODE -eq 0 ]; then
               echo "✅ Cookies обновлены, повторяем main.py..."
-              python -u main.py
+              $PARSER_CMD
+              exit $?
             else
               echo "❌ refresh_cf.py не смог пройти проверку"
               exit 1
