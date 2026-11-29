@@ -106,10 +106,11 @@ def build_sessions() -> List[Tuple[str, Any]]:
     if EGRESS_PROXY:
         channels.append(("EGRESS_PROXY", _make_session(EGRESS_PROXY)))
 
+    channels.append(("DIRECT", _make_session("")))
+
     if ACTIVE_WARP_PROXY:
         channels.append(("WARP", _make_session(ACTIVE_WARP_PROXY)))
 
-    channels.append(("DIRECT", _make_session("")))
     return channels
 
 
@@ -147,12 +148,18 @@ def smart_get(
     timeout: int = 30,
     expect_json: bool = False,
     retries_on_block: int = 1,
+    referer: Optional[str] = None,
 ) -> Tuple[Any, Optional[str]]:
     """Пробует каналы по очереди с ретраем при блоке/ошибке сети."""
+    req_headers: Dict[str, str] = {}
+    if referer:
+        req_headers["Referer"] = referer
+        req_headers["Origin"] = _build_site_root(referer)
+
     for attempt in range(retries_on_block + 1):
         for name, sess in SCRAPER_CHANNELS:
             try:
-                resp = sess.get(url, params=params, timeout=timeout)
+                resp = sess.get(url, params=params, headers=req_headers or None, timeout=timeout)
                 if is_cf_block(resp):
                     status = resp.status_code if resp is not None else "unknown"
                     logging.warning(f"⚠️ [{name}] Блок/челлендж ({status}) на {url}")
@@ -509,7 +516,7 @@ def extract_img_url(img_tag: Any) -> Optional[str]:
     return None
 
 
-def save_image(url, folder):
+def save_image(url, folder, referer: Optional[str] = None):
     if not url or url.startswith('data:'):
         return None
     folder.mkdir(parents=True, exist_ok=True)
@@ -526,16 +533,24 @@ def save_image(url, folder):
     dest = folder / fn
     timeout = 60 if ext in ['mp4', 'mov', 'm4v'] else 20
 
-    resp, _ = smart_get(url, timeout=timeout, expect_json=False)
+    resp, _ = smart_get(url, timeout=timeout, expect_json=False, referer=referer)
     if resp is not None and resp.status_code == 200 and resp.content:
-        dest.write_bytes(resp.content)
-        return str(dest)
-
-    try:
-        resp = requests.get(url, headers=FALLBACK_HEADERS, timeout=timeout)
-        if resp.status_code == 200:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" not in ctype:
             dest.write_bytes(resp.content)
             return str(dest)
+
+    fallback_headers = dict(FALLBACK_HEADERS)
+    if referer:
+        fallback_headers["Referer"] = referer
+
+    try:
+        resp = requests.get(url, headers=fallback_headers, timeout=timeout)
+        if resp.status_code == 200:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" not in ctype and resp.content:
+                dest.write_bytes(resp.content)
+                return str(dest)
     except Exception as e:
         logging.error(f"❌ Не удалось скачать файл {url}: {e}")
     return None
@@ -1030,7 +1045,7 @@ def parse_and_save(post, lang, stopwords, watermark_img_path: Optional[Path] = N
     if ordered_srcs:
         with ThreadPoolExecutor(3) as ex:
             future_to_idx = {
-                ex.submit(save_image, url, images_dir): i
+                ex.submit(save_image, url, images_dir, link): i
                 for i, url in enumerate(ordered_srcs)
             }
             for f in as_completed(future_to_idx):
