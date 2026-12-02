@@ -119,8 +119,20 @@ SCRAPER = SCRAPER_CHANNELS[0][1]
 TRANSLATE_SESSION = cffi_requests.Session(impersonate="chrome124")
 
 
+def _reload_cf_env():
+    global CF_COOKIE, CF_USER_AGENT, EGRESS_PROXY, WARP_PROXY, ACTIVE_WARP_PROXY
+    if load_dotenv is not None and ENV_PATH.exists():
+        load_dotenv(dotenv_path=ENV_PATH, override=True)
+    CF_COOKIE = os.getenv("CF_COOKIE", "").strip()
+    CF_USER_AGENT = os.getenv("CF_USER_AGENT", "").strip()
+    EGRESS_PROXY = os.getenv("EGRESS_PROXY", "").strip()
+    WARP_PROXY = os.getenv("WARP_PROXY", "").strip()
+    ACTIVE_WARP_PROXY = _detect_default_warp_proxy()
+
+
 def _rebuild_scraper_channels():
     global SCRAPER_CHANNELS, SCRAPER
+    _reload_cf_env()
     SCRAPER_CHANNELS = build_sessions()
     SCRAPER = SCRAPER_CHANNELS[0][1]
 
@@ -873,29 +885,45 @@ def fetch_posts_light(url: str, cid: int, limit: int, slug: str = "national") ->
     return None
 
 
+WARP_ROTATIONS_DONE = 0
+
+
 def fetch_single_post_full(url: str, aid: str, consecutive_blocks: int = 0) -> Tuple[Optional[Dict], int]:
+    global WARP_ROTATIONS_DONE
     if not str(aid).isdigit():
         return None, consecutive_blocks
     site_root = _build_site_root(url)
     endpoint = f"{site_root}/wp-json/wp/v2/posts/{aid}?_embed"
 
-    for attempt in range(2):
-        resp, ch = smart_get(endpoint, timeout=60, expect_json=True, retries_on_block=1)
-        if resp is not None:
-            try:
-                return resp.json(), 0
-            except Exception as e:
-                logging.error(f"❌ Ошибка JSON для ID={aid} [{ch}]: {e}")
-                return None, consecutive_blocks
+    resp, ch = smart_get(endpoint, timeout=45, expect_json=True, retries_on_block=0)
+    if resp is not None:
+        try:
+            return resp.json(), 0
+        except Exception as e:
+            logging.error(f"❌ Ошибка JSON для ID={aid} [{ch}]: {e}")
+            return None, consecutive_blocks
 
-        consecutive_blocks += 1
-        if attempt == 0 and consecutive_blocks >= 2 and not EGRESS_PROXY:
-            logging.warning(f"⚠️ Серия блоков ({consecutive_blocks}) на деталях ID={aid} — ротируем WARP...")
-            rotate_warp(hard=False)
-            _rebuild_scraper_channels()
-            time.sleep(2)
-            continue
-        break
+    consecutive_blocks += 1
+    if consecutive_blocks >= 2 and not EGRESS_PROXY:
+        hard_mode = WARP_ROTATIONS_DONE >= 2
+        logging.warning(
+            f"⚠️ Серия блоков ({consecutive_blocks}) на деталях ID={aid} — "
+            f"ротируем WARP (hard={hard_mode})..."
+        )
+        rotate_warp(hard=hard_mode)
+        WARP_ROTATIONS_DONE += 1
+        consecutive_blocks = 0
+        _rebuild_scraper_channels()
+        time.sleep(2)
+
+        resp_retry, ch_retry = smart_get(endpoint, timeout=45, expect_json=True, retries_on_block=0)
+        if resp_retry is not None:
+            try:
+                return resp_retry.json(), 0
+            except Exception as e:
+                logging.error(f"❌ Ошибка JSON после ротации WARP для ID={aid} [{ch_retry}]: {e}")
+                return None, 1
+        return None, 1
 
     logging.error(f"❌ Не удалось загрузить детали ID={aid} (блок/ошибка сети).")
     return None, consecutive_blocks
@@ -914,7 +942,7 @@ def parse_and_save(post, lang, stopwords, watermark_img_path: Optional[Path] = N
                 logging.info(f"🚫 ID={aid}: Стоп-слово '{ph}'")
                 return None
 
-    resp, ch = smart_get(link, timeout=30, expect_json=False)
+    resp, ch = smart_get(link, timeout=30, expect_json=False, retries_on_block=0)
     html_txt = resp.text if (resp is not None and resp.status_code == 200) else ""
     if not html_txt:
         logging.error(f"❌ ID={aid}: Не удалось открыть HTML статьи через доступные каналы.")
