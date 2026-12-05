@@ -344,6 +344,16 @@ def load_posted_ids(state_file: Path) -> List[str]:
         logging.warning(f"Не удалось загрузить историю: {e}")
         return []
 
+def _article_sort_key(item: dict):
+    raw_id = str(item.get("id", ""))
+    if raw_id.isdigit():
+        return (0, int(raw_id), "")
+    try:
+        return (0, int(raw_id, 16), raw_id)
+    except ValueError:
+        return (1, 0, raw_id)
+
+
 async def main(parsed_dir: str, state_file: str, limit: Optional[int], watermark_scale: float):
     token = os.getenv("TELEGRAM_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHANNEL")
@@ -355,10 +365,10 @@ async def main(parsed_dir: str, state_file: str, limit: Optional[int], watermark
 
     parsed_root = Path(parsed_dir)
     state_file_path = Path(state_file)
-    
+
     posted_ids_list = load_posted_ids(state_file_path)
     posted_ids_set = set(posted_ids_list)
-    
+
     to_post = []
     if not parsed_root.exists():
         logging.error(f"📂 Директория {parsed_dir} не найдена!")
@@ -373,15 +383,16 @@ async def main(parsed_dir: str, state_file: str, limit: Optional[int], watermark
                 if aid and aid != 'None' and aid not in posted_ids_set:
                     if v := validate_article(m, d):
                         to_post.append({
-                            "id": aid, 
-                            "html_title": v[0], 
-                            "text_path": v[1], 
-                            "image_paths": v[2], 
+                            "id": aid,
+                            "html_title": v[0],
+                            "text_path": v[1],
+                            "image_paths": v[2],
                             "original_title": v[3]
                         })
-            except: continue
+            except:
+                continue
 
-    to_post.sort(key=lambda x: int(x["id"]))
+    to_post.sort(key=_article_sort_key)
     if not to_post:
         logging.info("🔍 Нет новых статей для публикации.")
         return
@@ -396,7 +407,7 @@ async def main(parsed_dir: str, state_file: str, limit: Optional[int], watermark
         sent = 0
         for idx, art in enumerate(to_post):
             logging.info(f"📤 ID={art['id']} ({idx + 1}/{total_articles})")
-            
+
             # Проверяем, является ли эта статья последней в текущем пакете
             is_last_article = (idx == total_articles - 1)
             try:
@@ -405,17 +416,17 @@ async def main(parsed_dir: str, state_file: str, limit: Optional[int], watermark
                     # Медиа всегда отправляем тихо, звук только на тексте
                     for cid in chat_ids:
                         await send_media_group(client, token, cid, art["image_paths"], watermark_scale, silent=True)
-                
+
                 # Читаем текст из файла
                 txt = art["text_path"].read_text(encoding="utf-8").lstrip()
                 # Если в файле уже есть заголовок в начале, убираем его, чтобы не дублировать
                 if txt.startswith(art["original_title"]):
                     txt = txt[len(art["original_title"]):].lstrip()
-                
+
                 # HTML версия для Телеграм
                 full_html = f"{art['html_title']}\n\n{escape_html(txt)}"
                 chunks = chunk_text(re.sub(r'\n{3,}', '\n\n', full_html).strip())
-                
+
                 for i, c in enumerate(chunks):
                     is_last_chunk = (i == len(chunks) - 1)
 
@@ -426,11 +437,12 @@ async def main(parsed_dir: str, state_file: str, limit: Optional[int], watermark
                         {"text": "Обмен валют", "url": "https://t.me/mister1dollar"},
                         {"text": "Отзывы", "url": "https://t.me/feedback1dollar"}
                     ]]} if is_last_chunk else None
-                    
+
                     for cid in chat_ids:
                         await send_message(client, token, cid, c, reply_markup=markup, silent=should_be_silent)
-                
+
                 # --- FACEBOOK: POSTING ---
+
                 try:
                     # Собираем полный текст для FB (Заголовок + Тело)
                     # Ссылку на источник НЕ добавляем.
