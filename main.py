@@ -51,6 +51,7 @@ OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY")
 
 AI_MODELS = [
     "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "meta/muse-ember-1.1:free",
     "openrouter/free",  # авто-роутер: сам подберёт живую free-модель, не протухает
 ]
 
