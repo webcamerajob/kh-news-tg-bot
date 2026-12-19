@@ -60,6 +60,8 @@ CF_COOKIE = os.getenv("CF_COOKIE", "").strip()
 CF_USER_AGENT = os.getenv("CF_USER_AGENT", "").strip()
 EGRESS_PROXY = os.getenv("EGRESS_PROXY", "").strip()
 WARP_PROXY = os.getenv("WARP_PROXY", "").strip()
+DISABLE_DIRECT_FALLBACK = os.getenv("DISABLE_DIRECT_FALLBACK", "").strip().lower() in ("1", "true", "yes")
+YOUTUBE_COOKIES_FILE = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
 
 
 def _detect_default_warp_proxy() -> str:
@@ -106,28 +108,29 @@ def build_sessions() -> List[Tuple[str, Any]]:
 
     if EGRESS_PROXY:
         channels.append(("EGRESS_PROXY", _make_session(EGRESS_PROXY)))
-
-    channels.append(("DIRECT", _make_session("")))
-
-    if ACTIVE_WARP_PROXY:
+    elif ACTIVE_WARP_PROXY:
         channels.append(("WARP", _make_session(ACTIVE_WARP_PROXY)))
+
+    if not DISABLE_DIRECT_FALLBACK:
+        channels.append(("DIRECT", _make_session("")))
 
     return channels
 
 
 SCRAPER_CHANNELS = build_sessions()
-SCRAPER = SCRAPER_CHANNELS[0][1]
+SCRAPER = SCRAPER_CHANNELS[0][1] if SCRAPER_CHANNELS else _make_session("")
 TRANSLATE_SESSION = cffi_requests.Session(impersonate="chrome124")
 
 
 def _reload_cf_env():
-    global CF_COOKIE, CF_USER_AGENT, EGRESS_PROXY, WARP_PROXY, ACTIVE_WARP_PROXY
+    global CF_COOKIE, CF_USER_AGENT, EGRESS_PROXY, WARP_PROXY, ACTIVE_WARP_PROXY, YOUTUBE_COOKIES_FILE
     if load_dotenv is not None and ENV_PATH.exists():
         load_dotenv(dotenv_path=ENV_PATH, override=True)
     CF_COOKIE = os.getenv("CF_COOKIE", "").strip()
     CF_USER_AGENT = os.getenv("CF_USER_AGENT", "").strip()
     EGRESS_PROXY = os.getenv("EGRESS_PROXY", "").strip()
     WARP_PROXY = os.getenv("WARP_PROXY", "").strip()
+    YOUTUBE_COOKIES_FILE = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
     ACTIVE_WARP_PROXY = _detect_default_warp_proxy()
 
 
@@ -135,7 +138,7 @@ def _rebuild_scraper_channels():
     global SCRAPER_CHANNELS, SCRAPER
     _reload_cf_env()
     SCRAPER_CHANNELS = build_sessions()
-    SCRAPER = SCRAPER_CHANNELS[0][1]
+    SCRAPER = SCRAPER_CHANNELS[0][1] if SCRAPER_CHANNELS else _make_session("")
 
 
 def is_cf_block(resp: Any) -> bool:
@@ -364,12 +367,9 @@ def smart_process_and_translate(title: str, body: str, lang: str) -> Tuple[str, 
         user_prompt = f"RAW TEXT:\n{safe_body}\n\nFINAL EDITED STORY:"
 
         ai_result = ""
-        for model in AI_MODELS:
+        for idx, model in enumerate(AI_MODELS):
             try:
                 logging.info(f"🚀 Запрос к OpenRouter: {model}...")
-
-                if model != AI_MODELS[0]:
-                    time.sleep(2)
 
                 response = requests.post(
                     url="https://openrouter.ai/api/v1/chat/completions",
@@ -387,7 +387,7 @@ def smart_process_and_translate(title: str, body: str, lang: str) -> Tuple[str, 
                         "temperature": 0.0,
                         "max_tokens": 4096,
                     },
-                    timeout=50,
+                    timeout=30,
                 )
                 if response.status_code == 200:
                     result = response.json()
@@ -397,6 +397,8 @@ def smart_process_and_translate(title: str, body: str, lang: str) -> Tuple[str, 
                         break
                 else:
                     logging.warning(f"⚠️ Сбой {model} (Код {response.status_code}): {response.text[:100]}")
+                    if response.status_code == 429 and idx + 1 < len(AI_MODELS):
+                        time.sleep(2)
                     continue
             except Exception as e:
                 logging.error(f"⚠️ Ошибка сети с {model}: {e}")
@@ -546,12 +548,16 @@ def save_image(url, folder, referer: Optional[str] = None):
     dest = folder / fn
     timeout = 60 if ext in ['mp4', 'mov', 'm4v'] else 20
 
-    resp, _ = smart_get(url, timeout=timeout, expect_json=False, referer=referer)
+    resp, _ = smart_get(url, timeout=timeout, expect_json=False, retries_on_block=0, referer=referer)
     if resp is not None and resp.status_code == 200 and resp.content:
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if "text/html" not in ctype:
             dest.write_bytes(resp.content)
             return str(dest)
+
+    # Фолбэк через requests только если нет активного прокси/WARP-канала, уже отдавшего 403
+    if SCRAPER_CHANNELS:
+        return None
 
     fallback_headers = dict(FALLBACK_HEADERS)
     if referer:
@@ -582,38 +588,54 @@ def get_video_duration(video_path: Path) -> float:
         return 0.0
 
 
-def download_youtube_via_loader_to(video_url, output_path):
-    max_attempts = 3
-    proxy_to_use = EGRESS_PROXY or ACTIVE_WARP_PROXY or None
+def _is_youtube_bot_block(err_msg: str) -> bool:
+    low = (err_msg or "").lower()
+    return (
+        "sign in to confirm you’re not a bot" in low
+        or "sign in to confirm you're not a bot" in low
+        or "confirm you’re not a bot" in low
+        or "confirm you're not a bot" in low
+        or "http error 403" in low
+    )
 
+
+def download_youtube_via_loader_to(video_url, output_path):
+    proxy_to_use = EGRESS_PROXY or ACTIVE_WARP_PROXY or None
+    cookies_file = YOUTUBE_COOKIES_FILE if (YOUTUBE_COOKIES_FILE and Path(YOUTUBE_COOKIES_FILE).exists()) else ""
+
+    ydl_opts = {
+        'format': 'bestvideo[height<=360]+bestaudio/best[height<=360]/best',
+        'outtmpl': str(output_path),
+        'merge_output_format': 'mp4',
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+    }
+    if proxy_to_use:
+        ydl_opts['proxy'] = proxy_to_use
+    if cookies_file:
+        ydl_opts['cookiefile'] = cookies_file
+
+    max_attempts = 2 if cookies_file else 1
     for attempt in range(1, max_attempts + 1):
         try:
-            logging.info(f"⬇️ [yt_dlp] Попытка {attempt} для: {video_url}")
-            ydl_opts = {
-                'format': 'bestvideo[height<=360]+bestaudio/best[height<=360]/best',
-                'outtmpl': str(output_path),
-                'merge_output_format': 'mp4',
-                'quiet': True,
-                'no_warnings': True,
-            }
-            if proxy_to_use:
-                ydl_opts['proxy'] = proxy_to_use
+            logging.info(f"⬇️ [yt_dlp] Попытка {attempt}/{max_attempts} для: {video_url}")
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([video_url])
             if Path(output_path).exists() and Path(output_path).stat().st_size > 0:
                 logging.info("✅ Видео успешно скачано.")
                 return True
-            else:
-                logging.warning("⚠️ yt_dlp завершил работу, но файл пустой.")
+            logging.warning("⚠️ yt_dlp завершил работу, но файл пустой.")
         except Exception as e:
-            logging.warning(f"⚠️ Ошибка скачивания (попытка {attempt}): {e}")
+            err_str = str(e)
+            logging.warning(f"⚠️ Ошибка скачивания YouTube (попытка {attempt}): {err_str}")
+            if _is_youtube_bot_block(err_str) and not cookies_file:
+                logging.info("⏭️ YouTube требует авторизацию/cookies на этом IP — пропускаем без ротации WARP.")
+                break
+            if attempt < max_attempts:
+                time.sleep(2)
 
-        if attempt < max_attempts and not EGRESS_PROXY:
-            logging.info("♻️ Запускаем ротацию WARP...")
-            rotate_warp(hard=True)
-            time.sleep(3)
-
-    logging.error("❌ Не удалось скачать видео после всех попыток.")
+    logging.warning("⏭️ Видео YouTube не скачано, продолжаем статью без него.")
     return False
 
 
@@ -629,8 +651,10 @@ def download_via_loader_to(video_url, output_path):
     proxy_to_use = EGRESS_PROXY or ACTIVE_WARP_PROXY
     if proxy_to_use:
         ydl_opts['proxy'] = proxy_to_use
+    if YOUTUBE_COOKIES_FILE and Path(YOUTUBE_COOKIES_FILE).exists():
+        ydl_opts['cookiefile'] = YOUTUBE_COOKIES_FILE
 
-    for attempt in range(1, 4):
+    for attempt in range(1, 3):
         try:
             logging.info(f"⬇️ Качаем видео (Попытка {attempt}): {video_url}")
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -638,12 +662,11 @@ def download_via_loader_to(video_url, output_path):
             if Path(output_path).exists() and Path(output_path).stat().st_size > 0:
                 logging.info("✅ Видео успешно скачано!")
                 return True
-            else:
-                logging.warning("⚠️ yt-dlp отработал, но файл пуст.")
-                time.sleep(3)
+            logging.warning("⚠️ yt-dlp отработал, но файл пуст.")
+            time.sleep(2)
         except Exception as e:
             logging.error(f"❌ Ошибка yt-dlp: {type(e).__name__}: {e}")
-            time.sleep(5)
+            break
 
     return False
 
@@ -694,7 +717,7 @@ def add_watermark(input_video, watermark_img, output_video):
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         return True
     except subprocess.CalledProcessError as e:
-        logging.error(f"❌ FFmpeg Error: {e.stderr.decode()}")
+        logging.error(f"❌ FFmpeg Error: {e.stderr.decode(errors='replace')}")
         return False
 
 
@@ -789,7 +812,6 @@ def _fetch_posts_from_category_html(base_url: str, slug: str, limit: int) -> Opt
 
     soup = BeautifulSoup(resp.text, "html.parser")
 
-    # Ищем внутри основного контента, чтобы не цеплять хедер/футер/сайдбары
     containers = soup.select(
         "main, "
         "div.td-ss-main-content, "
@@ -818,11 +840,9 @@ def _fetch_posts_from_category_html(base_url: str, slug: str, limit: int) -> Opt
                 continue
 
             path = urlparse.urlparse(href).path.strip("/")
-            # У статей Khmer Times обычно плоский слаг или 1-2 сегмента без служебных разделов
             if not path or path.count("/") > 1:
                 continue
 
-            # Отбрасываем ссылки внутри навигации/меню/пагинации
             if a.find_parent(["nav", "header", "footer", "aside"]):
                 continue
 
@@ -905,7 +925,7 @@ def fetch_single_post_full(url: str, aid: str, consecutive_blocks: int = 0) -> T
             return None, consecutive_blocks
 
     consecutive_blocks += 1
-    if consecutive_blocks >= 2 and not EGRESS_PROXY:
+    if consecutive_blocks >= 2 and not EGRESS_PROXY and ACTIVE_WARP_PROXY:
         hard_mode = WARP_ROTATIONS_DONE >= 2
         logging.warning(
             f"⚠️ Серия блоков ({consecutive_blocks}) на деталях ID={aid} — "
@@ -1190,6 +1210,9 @@ def main():
     parser.add_argument("--watermark-image", default="watermark.png", help="Path to watermark PNG for videos")
     args = parser.parse_args()
 
+    _rebuild_scraper_channels()
+    logging.info(f"🔌 Активные каналы: {[name for name, _ in SCRAPER_CHANNELS]}")
+
     watermark_path = Path(args.watermark_image) if args.watermark_image else None
 
     if watermark_path and watermark_path.exists():
@@ -1259,9 +1282,11 @@ def main():
             print("NEW_ARTICLES_STATUS:false")
             logging.info("🔍 Новых статей не найдено.")
 
+    except SystemExit:
+        raise
     except Exception:
         logging.exception("🚨 Критическая ошибка в main:")
-        exit(1)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
