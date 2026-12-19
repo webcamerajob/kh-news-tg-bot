@@ -1,8 +1,11 @@
 import os
 import sys
 import time
+import shutil
+import socket
 import logging
 from pathlib import Path
+from urllib.parse import urlparse
 from patchright.sync_api import sync_playwright
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -41,6 +44,37 @@ def update_env_values(env_path: Path, updates: dict[str, str]) -> None:
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
+def _tcp_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _resolve_browser_proxy() -> dict | None:
+    if os.getenv("CF_DISABLE_PROXY", "").strip().lower() in ("1", "true", "yes"):
+        return None
+
+    raw_proxy = os.getenv("EGRESS_PROXY", "").strip()
+    if raw_proxy:
+        parsed = urlparse(raw_proxy if "://" in raw_proxy else f"socks5://{raw_proxy}")
+        if parsed.hostname and parsed.port:
+            server = f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"
+            cfg = {"server": server}
+            if parsed.username:
+                cfg["username"] = parsed.username
+            if parsed.password:
+                cfg["password"] = parsed.password
+            return cfg
+
+    warp_port = int(os.getenv("CF_WARP_PORT", "40000"))
+    if _tcp_port_open("127.0.0.1", warp_port):
+        return {"server": f"socks5://127.0.0.1:{warp_port}"}
+
+    return None
+
+
 def _cleanup_profile_locks(profile_dir: Path) -> None:
     for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "DevToolsActivePort"):
         lock_file = profile_dir / lock_name
@@ -49,6 +83,16 @@ def _cleanup_profile_locks(profile_dir: Path) -> None:
                 lock_file.unlink()
             except Exception:
                 pass
+
+
+def _reset_profile_dir(profile_dir: Path) -> None:
+    try:
+        if profile_dir.exists():
+            shutil.rmtree(profile_dir, ignore_errors=True)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        logging.info("🧹 Профиль cf_profile сброшен после WAF-блокировки")
+    except Exception as e:
+        logging.warning(f"⚠️ Не удалось очистить cf_profile: {e}")
 
 
 def _clear_cf_clearance(context) -> None:
@@ -134,15 +178,24 @@ def refresh_cloudflare(
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     _cleanup_profile_locks(PROFILE_DIR)
 
-    logging.info(f"🌐 Открываем {url} (ожидание до {max_wait_sec} сек)...")
+    proxy_cfg = _resolve_browser_proxy()
+    if proxy_cfg:
+        logging.info(f"🌐 Открываем {url} через прокси {proxy_cfg['server']} (ожидание до {max_wait_sec} сек)...")
+    else:
+        logging.info(f"🌐 Открываем {url} напрямую (ожидание до {max_wait_sec} сек)...")
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
-            headless=False,
-            no_viewport=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage"],
-        )
+        launch_kwargs = {
+            "user_data_dir": str(PROFILE_DIR),
+            "headless": False,
+            "no_viewport": True,
+            "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+
+        context = p.chromium.launch_persistent_context(**launch_kwargs)
+        waf_blocked = False
 
         try:
             page = context.pages[0] if context.pages else context.new_page()
@@ -172,6 +225,7 @@ def refresh_cloudflare(
 
                 title_lower = cur_title.strip().lower()
                 if "attention required" in title_lower:
+                    waf_blocked = True
                     logging.error(f"🛑 Жёсткий WAF-блок Cloudflare: URL={cur_url!r}, Title={cur_title!r}")
                     break
 
@@ -236,6 +290,8 @@ def refresh_cloudflare(
                 context.close()
             except Exception:
                 pass
+            if waf_blocked:
+                _reset_profile_dir(PROFILE_DIR)
 
 
 if __name__ == "__main__":
