@@ -176,6 +176,16 @@ jobs:
             echo "new_articles_found=false" >> $GITHUB_OUTPUT
           fi
 
+      - name: Upload Cloudflare debug artifacts
+        if: failure() && steps.parse_step.outputs.fetched == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cf-debug-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            cf_debug/cf_debug.png
+            cf_debug/cf_debug.html
+          if-no-files-found: ignore
+
       - name: Run poster
         if: steps.parse_step.outputs.fetched == 'true' && steps.parse_step.outputs.new_articles_found == 'true'
         run: |
