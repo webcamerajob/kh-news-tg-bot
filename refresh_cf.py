@@ -10,6 +10,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 BASE_DIR = Path(__file__).parent
 ENV_PATH = BASE_DIR / ".env"
 PROFILE_DIR = BASE_DIR / "cf_profile"
+DEBUG_DIR = BASE_DIR / "cf_debug"
 TARGET_URL = os.getenv("CF_TARGET_URL", "https://www.khmertimeskh.com/category/national/").strip()
 MAX_WAIT_SEC = int(os.getenv("CF_MAX_WAIT_SEC", "90"))
 
@@ -50,6 +51,28 @@ def _cleanup_profile_locks(profile_dir: Path) -> None:
                 pass
 
 
+def _clear_cf_clearance(context) -> None:
+    try:
+        context.clear_cookies(name="cf_clearance")
+        logging.info("🧹 Удалена cookie cf_clearance перед перезагрузкой")
+    except Exception:
+        pass
+
+
+def _dump_debug_artifacts(page, context) -> None:
+    try:
+        DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        png_path = DEBUG_DIR / "cf_debug.png"
+        html_path = DEBUG_DIR / "cf_debug.html"
+        page.screenshot(path=str(png_path), full_page=True)
+        html_path.write_text(page.content() or "", encoding="utf-8")
+        frame_urls = [f.url for f in page.frames if f.url]
+        cookie_names = [c.get("name") for c in context.cookies() if c.get("name")]
+        logging.info(f"🩺 Диагностика сохранена в {DEBUG_DIR} | frames={frame_urls} | cookies={cookie_names}")
+    except Exception as e:
+        logging.warning(f"⚠️ Не удалось сохранить диагностику: {e}")
+
+
 def _page_has_real_content(page) -> bool:
     try:
         title = (page.title() or "").strip().lower()
@@ -78,20 +101,29 @@ def _page_has_real_content(page) -> bool:
 
 
 def _try_click_turnstile(page) -> bool:
+    frames_info = []
     for frame in page.frames:
-        if "challenges.cloudflare.com" in (frame.url or ""):
+        f_url = frame.url or ""
+        if "challenges.cloudflare.com" in f_url or "turnstile" in f_url:
             try:
                 frame_el = frame.frame_element()
                 box = frame_el.bounding_box()
+                frames_info.append((f_url, box))
                 if box and box["width"] > 0 and box["height"] > 0:
                     target_x = box["x"] + 30
                     target_y = box["y"] + box["height"] / 2
+                    logging.info(
+                        f"📐 Turnstile box={box} -> клик ({target_x:.1f}, {target_y:.1f}) | url={f_url}"
+                    )
                     page.mouse.move(target_x, target_y, steps=20)
                     time.sleep(0.35)
                     page.mouse.click(target_x, target_y)
                     return True
-            except Exception:
-                pass
+            except Exception as e:
+                logging.warning(f"⚠️ Ошибка чтения box для фрейма {f_url}: {e}")
+
+    all_frames = [f.url for f in page.frames if f.url]
+    logging.info(f"ℹ️ Turnstile iframe не найден/скрыт. Frames={all_frames or frames_info}")
     return False
 
 
@@ -158,6 +190,7 @@ def refresh_cloudflare(
                     reloaded_once = True
                     click_attempts = 0
                     last_click_time = now
+                    _clear_cf_clearance(context)
                     logging.info("🔄 Страница зависла на проверке — перезагружаем вкладку...")
                     try:
                         page.reload(wait_until="domcontentloaded")
@@ -171,6 +204,7 @@ def refresh_cloudflare(
                     f"❌ Не дождались загрузки контента за {max_wait_sec} сек. "
                     f"URL={page.url!r}, Title={page.title()!r}"
                 )
+                _dump_debug_artifacts(page, context)
                 return False
 
             time.sleep(3)
@@ -188,6 +222,7 @@ def refresh_cloudflare(
                 logging.error(
                     f"❌ Cookies не найдены. Всего в контексте: {len(cookies)}, URL={page.url!r}"
                 )
+                _dump_debug_artifacts(page, context)
                 return False
 
             update_env_values(ENV_PATH, {
