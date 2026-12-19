@@ -121,28 +121,48 @@ def refresh_cloudflare(
             deadline = start_time + max_wait_sec
             passed = False
             last_log = 0.0
-            clicked_turnstile = False
+            last_click_time = 0.0
+            click_attempts = 0
+            reloaded_once = False
+            reload_budget_sec = max(35.0, min(55.0, max_wait_sec * 0.5))
 
             while time.time() < deadline:
                 now = time.time()
+                try:
+                    cur_title = page.title() or ""
+                    cur_url = page.url or url
+                except Exception:
+                    cur_title, cur_url = "", url
+
                 if now - last_log >= 10:
-                    try:
-                        cur_title = page.title()
-                        cur_url = page.url
-                    except Exception:
-                        cur_title, cur_url = "", url
                     logging.info(f"⏳ Ждём загрузки/проверки... URL={cur_url} | Title={cur_title!r}")
                     last_log = now
+
+                title_lower = cur_title.strip().lower()
+                if "attention required" in title_lower:
+                    logging.error(f"🛑 Жёсткий WAF-блок Cloudflare: URL={cur_url!r}, Title={cur_title!r}")
+                    break
 
                 if _page_has_real_content(page):
                     passed = True
                     break
 
-                # Запасной клик по виджету Turnstile, если висит дольше 15 сек
-                if now - start_time > 15 and not clicked_turnstile:
+                elapsed = now - start_time
+                if elapsed > 15 and click_attempts < 3 and (now - last_click_time) >= 16:
                     if _try_click_turnstile(page):
-                        clicked_turnstile = True
-                        logging.info("🖱️ Выполнен запасной клик по виджету Turnstile")
+                        click_attempts += 1
+                        last_click_time = now
+                        logging.info(f"🖱️ Выполнен запасной клик по виджету Turnstile (#{click_attempts})")
+
+                if (not reloaded_once) and elapsed >= reload_budget_sec and (deadline - now) >= 20:
+                    reloaded_once = True
+                    click_attempts = 0
+                    last_click_time = now
+                    logging.info("🔄 Страница зависла на проверке — перезагружаем вкладку...")
+                    try:
+                        page.reload(wait_until="domcontentloaded")
+                    except Exception:
+                        pass
 
                 time.sleep(1.5)
 
