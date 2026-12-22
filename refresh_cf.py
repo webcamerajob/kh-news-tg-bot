@@ -14,8 +14,9 @@ BASE_DIR = Path(__file__).parent
 ENV_PATH = BASE_DIR / ".env"
 PROFILE_DIR = BASE_DIR / "cf_profile"
 DEBUG_DIR = BASE_DIR / "cf_debug"
+ROOT_URL = os.getenv("CF_ROOT_URL", "https://www.khmertimeskh.com/").strip()
 TARGET_URL = os.getenv("CF_TARGET_URL", "https://www.khmertimeskh.com/category/national/").strip()
-MAX_WAIT_SEC = int(os.getenv("CF_MAX_WAIT_SEC", "90"))
+MAX_WAIT_SEC = int(os.getenv("CF_MAX_WAIT_SEC", "75"))
 
 
 def update_env_values(env_path: Path, updates: dict[str, str]) -> None:
@@ -75,32 +76,14 @@ def _resolve_browser_proxy() -> dict | None:
     return None
 
 
-def _cleanup_profile_locks(profile_dir: Path) -> None:
-    for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "DevToolsActivePort"):
-        lock_file = profile_dir / lock_name
-        if lock_file.exists():
-            try:
-                lock_file.unlink()
-            except Exception:
-                pass
-
-
 def _reset_profile_dir(profile_dir: Path) -> None:
     try:
         if profile_dir.exists():
             shutil.rmtree(profile_dir, ignore_errors=True)
         profile_dir.mkdir(parents=True, exist_ok=True)
-        logging.info("🧹 Профиль cf_profile сброшен после WAF-блокировки")
+        logging.info("🧹 Профиль cf_profile полностью очищен")
     except Exception as e:
         logging.warning(f"⚠️ Не удалось очистить cf_profile: {e}")
-
-
-def _clear_cf_clearance(context) -> None:
-    try:
-        context.clear_cookies(name="cf_clearance")
-        logging.info("🧹 Удалена cookie cf_clearance перед перезагрузкой")
-    except Exception:
-        pass
 
 
 def _dump_debug_artifacts(page, context) -> None:
@@ -132,6 +115,7 @@ def _page_has_real_content(page) -> bool:
         "verify you are human",
         "cf-browser-verification",
         "ddos-guard",
+        "stuck looping",
     )
     if any(m in title or m in body_text[:1000] for m in challenge_markers):
         return False
@@ -144,20 +128,26 @@ def _page_has_real_content(page) -> bool:
     return len(body_text) > 400 and links_count >= 5
 
 
+def _is_stuck_looping(page) -> bool:
+    try:
+        body_text = (page.inner_text("body") or "").lower()
+        return "stuck looping" in body_text
+    except Exception:
+        return False
+
+
 def _try_click_turnstile(page) -> bool:
-    frames_info = []
     for frame in page.frames:
         f_url = frame.url or ""
         if "challenges.cloudflare.com" in f_url or "turnstile" in f_url:
             try:
                 frame_el = frame.frame_element()
                 box = frame_el.bounding_box()
-                frames_info.append((f_url, box))
                 if box and box["width"] > 0 and box["height"] > 0:
                     target_x = box["x"] + 30
                     target_y = box["y"] + box["height"] / 2
                     logging.info(
-                        f"📐 Turnstile box={box} -> клик ({target_x:.1f}, {target_y:.1f}) | url={f_url}"
+                        f"📐 Turnstile box={box} -> клик ({target_x:.1f}, {target_y:.1f})"
                     )
                     page.mouse.move(target_x, target_y, steps=20)
                     time.sleep(0.35)
@@ -165,103 +155,111 @@ def _try_click_turnstile(page) -> bool:
                     return True
             except Exception as e:
                 logging.warning(f"⚠️ Ошибка чтения box для фрейма {f_url}: {e}")
-
-    all_frames = [f.url for f in page.frames if f.url]
-    logging.info(f"ℹ️ Turnstile iframe не найден/скрыт. Frames={all_frames or frames_info}")
     return False
 
 
+def _wait_for_pass(page, max_wait_sec: int) -> tuple[bool, str]:
+    start_time = time.time()
+    deadline = start_time + max_wait_sec
+    last_log = 0.0
+    last_click_time = 0.0
+    click_attempts = 0
+    stuck_seen_at: float | None = None
+
+    while time.time() < deadline:
+        now = time.time()
+        try:
+            cur_title = page.title() or ""
+            cur_url = page.url or ""
+        except Exception:
+            cur_title, cur_url = "", ""
+
+        if now - last_log >= 10:
+            logging.info(f"⏳ Ждём... URL={cur_url} | Title={cur_title!r}")
+            last_log = now
+
+        if "attention required" in cur_title.strip().lower():
+            logging.error(f"🛑 Жёсткий WAF-блок Cloudflare: Title={cur_title!r}")
+            return False, "waf_block"
+
+        if _page_has_real_content(page):
+            return True, "ok"
+
+        if _is_stuck_looping(page):
+            if stuck_seen_at is None:
+                stuck_seen_at = now
+                logging.warning("⚠️ Обнаружено 'Stuck looping?' — ждём ещё 12 сек и выходим для смены IP")
+            elif now - stuck_seen_at >= 12:
+                return False, "stuck_loop"
+
+        elapsed = now - start_time
+        if elapsed > 12 and click_attempts < 2 and (now - last_click_time) >= 15:
+            if _try_click_turnstile(page):
+                click_attempts += 1
+                last_click_time = now
+                logging.info(f"🖱️ Клик по виджету Turnstile (#{click_attempts})")
+
+        time.sleep(1.5)
+
+    return False, "timeout"
+
+
 def refresh_cloudflare(
-    url: str = TARGET_URL,
+    root_url: str = ROOT_URL,
+    target_url: str = TARGET_URL,
     max_wait_sec: int = MAX_WAIT_SEC,
 ) -> bool:
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    _cleanup_profile_locks(PROFILE_DIR)
+    # Всегда стартуем с чистого профиля, чтобы не палить старые cookies / localStorage с другого IP
+    _reset_profile_dir(PROFILE_DIR)
 
     proxy_cfg = _resolve_browser_proxy()
     if proxy_cfg:
-        logging.info(f"🌐 Открываем {url} через прокси {proxy_cfg['server']} (ожидание до {max_wait_sec} сек)...")
+        logging.info(f"🌐 Старт через прокси {proxy_cfg['server']} (лимит {max_wait_sec} сек)...")
     else:
-        logging.info(f"🌐 Открываем {url} напрямую (ожидание до {max_wait_sec} сек)...")
+        logging.info(f"🌐 Старт напрямую (лимит {max_wait_sec} сек)...")
 
     with sync_playwright() as p:
         launch_kwargs = {
             "user_data_dir": str(PROFILE_DIR),
             "headless": False,
             "no_viewport": True,
-            "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+            "locale": "en-US",
+            "timezone_id": "Asia/Phnom_Penh",
+            "args": ["--no-sandbox", "--disable-dev-shm-usage", "--lang=en-US"],
         }
         if proxy_cfg:
             launch_kwargs["proxy"] = proxy_cfg
 
         context = p.chromium.launch_persistent_context(**launch_kwargs)
-        waf_blocked = False
+        should_reset = False
 
         try:
             page = context.pages[0] if context.pages else context.new_page()
-            page.set_default_timeout(60000)
-            page.goto(url, wait_until="domcontentloaded")
+            page.set_default_timeout(45000)
 
-            start_time = time.time()
-            deadline = start_time + max_wait_sec
-            passed = False
-            last_log = 0.0
-            last_click_time = 0.0
-            click_attempts = 0
-            reloaded_once = False
-            reload_budget_sec = max(35.0, min(55.0, max_wait_sec * 0.5))
-
-            while time.time() < deadline:
-                now = time.time()
-                try:
-                    cur_title = page.title() or ""
-                    cur_url = page.url or url
-                except Exception:
-                    cur_title, cur_url = "", url
-
-                if now - last_log >= 10:
-                    logging.info(f"⏳ Ждём загрузки/проверки... URL={cur_url} | Title={cur_title!r}")
-                    last_log = now
-
-                title_lower = cur_title.strip().lower()
-                if "attention required" in title_lower:
-                    waf_blocked = True
-                    logging.error(f"🛑 Жёсткий WAF-блок Cloudflare: URL={cur_url!r}, Title={cur_title!r}")
-                    break
-
-                if _page_has_real_content(page):
-                    passed = True
-                    break
-
-                elapsed = now - start_time
-                if elapsed > 15 and click_attempts < 3 and (now - last_click_time) >= 16:
-                    if _try_click_turnstile(page):
-                        click_attempts += 1
-                        last_click_time = now
-                        logging.info(f"🖱️ Выполнен запасной клик по виджету Turnstile (#{click_attempts})")
-
-                if (not reloaded_once) and elapsed >= reload_budget_sec and (deadline - now) >= 20:
-                    reloaded_once = True
-                    click_attempts = 0
-                    last_click_time = now
-                    _clear_cf_clearance(context)
-                    logging.info("🔄 Страница зависла на проверке — перезагружаем вкладку...")
-                    try:
-                        page.reload(wait_until="domcontentloaded")
-                    except Exception:
-                        pass
-
-                time.sleep(1.5)
+            logging.info(f"🚪 Прогрев через корень: {root_url}")
+            page.goto(root_url, wait_until="domcontentloaded")
+            passed, reason = _wait_for_pass(page, max_wait_sec)
 
             if not passed:
-                logging.error(
-                    f"❌ Не дождались загрузки контента за {max_wait_sec} сек. "
-                    f"URL={page.url!r}, Title={page.title()!r}"
-                )
+                should_reset = True
+                logging.error(f"❌ Не прошли Cloudflare на {root_url} (причина: {reason})")
                 _dump_debug_artifacts(page, context)
+                update_env_values(ENV_PATH, {"CF_COOKIE": "", "CF_USER_AGENT": ""})
                 return False
 
-            time.sleep(3)
+            if target_url and target_url.rstrip("/") != root_url.rstrip("/"):
+                logging.info(f"➡️ Переход на целевую страницу: {target_url}")
+                page.goto(target_url, wait_until="domcontentloaded", referer=root_url)
+                passed_target, reason_target = _wait_for_pass(page, 45)
+                if not passed_target:
+                    should_reset = True
+                    logging.error(f"❌ Не прошли на целевую страницу (причина: {reason_target})")
+                    _dump_debug_artifacts(page, context)
+                    update_env_values(ENV_PATH, {"CF_COOKIE": "", "CF_USER_AGENT": ""})
+                    return False
+
+            time.sleep(2)
 
             cookies = context.cookies()
             domain_cookies = [
@@ -273,10 +271,10 @@ def refresh_cloudflare(
             user_agent = page.evaluate("navigator.userAgent") or ""
 
             if not cookie_str:
-                logging.error(
-                    f"❌ Cookies не найдены. Всего в контексте: {len(cookies)}, URL={page.url!r}"
-                )
+                should_reset = True
+                logging.error(f"❌ Cookies не найдены. Всего в контексте: {len(cookies)}")
                 _dump_debug_artifacts(page, context)
+                update_env_values(ENV_PATH, {"CF_COOKIE": "", "CF_USER_AGENT": ""})
                 return False
 
             update_env_values(ENV_PATH, {
@@ -290,7 +288,7 @@ def refresh_cloudflare(
                 context.close()
             except Exception:
                 pass
-            if waf_blocked:
+            if should_reset:
                 _reset_profile_dir(PROFILE_DIR)
 
 
