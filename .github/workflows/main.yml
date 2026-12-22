@@ -54,17 +54,22 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'requirements-*.txt'
 
-      - name: Cache pip, apt & Patchright Chromium
+      - name: Cache Patchright Chromium
+        id: cache_playwright
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cache/pip
-            ~/.cache/ms-playwright
-            /var/cache/apt/archives
-          key: ${{ runner.os }}-py312-cf-${{ hashFiles('requirements-parser.txt', 'requirements-poster.txt', '.github/workflows/*.yml') }}-patchright-1.64.4
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-patchright-1.64.4-chromium
           restore-keys: |
-            ${{ runner.os }}-py312-cf-${{ hashFiles('requirements-parser.txt', 'requirements-poster.txt') }}-patchright-1.64.4
-            ${{ runner.os }}-py312-cf-
+            ${{ runner.os }}-patchright-1.64.4-
+
+      - name: Cache apt archives
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ runner.os }}-apt-ffmpeg-xvfb-warp-v1
+          restore-keys: |
+            ${{ runner.os }}-apt-
 
       - name: Install FFmpeg & Xvfb
         run: |
@@ -79,11 +84,11 @@ jobs:
           if [ -f requirements-poster.txt ]; then pip install --prefer-binary -r requirements-poster.txt; fi
           if [ -f refresh_cf.py ]; then
             pip install --prefer-binary patchright==1.64.4
-            if [ ! -d "$HOME/.cache/ms-playwright" ] || [ -z "$(ls -A "$HOME/.cache/ms-playwright" 2>/dev/null)" ]; then
+            if [ "${{ steps.cache_playwright.outputs.cache-hit }}" != "true" ] || [ ! -d "$HOME/.cache/ms-playwright" ] || [ -z "$(ls -A "$HOME/.cache/ms-playwright" 2>/dev/null)" ]; then
               patchright install-deps chromium || true
               patchright install chromium
             else
-              echo "Chromium кеш найден, пропускаем переустановку"
+              echo "Chromium восстановлен из кеша"
             fi
           fi
 
