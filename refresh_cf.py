@@ -158,6 +158,17 @@ def _try_click_turnstile(page) -> bool:
     return False
 
 
+def _dedupe_cookies(cookies: list[dict]) -> dict[str, str]:
+    """Оставляет по одному актуальному значению на каждое имя cookie (без дублей cf_clearance)."""
+    jar: dict[str, str] = {}
+    for c in cookies:
+        name = (c.get("name") or "").strip()
+        value = c.get("value")
+        if name and value is not None:
+            jar[name] = value
+    return jar
+
+
 def _wait_for_pass(page, max_wait_sec: int) -> tuple[bool, str]:
     start_time = time.time()
     deadline = start_time + max_wait_sec
@@ -193,11 +204,15 @@ def _wait_for_pass(page, max_wait_sec: int) -> tuple[bool, str]:
                 return False, "stuck_loop"
 
         elapsed = now - start_time
-        if elapsed > 12 and click_attempts < 2 and (now - last_click_time) >= 15:
+        if elapsed > 12 and click_attempts < 2 and (now - last_click_time) >= 16:
             if _try_click_turnstile(page):
                 click_attempts += 1
                 last_click_time = now
                 logging.info(f"🖱️ Клик по виджету Turnstile (#{click_attempts})")
+                try:
+                    page.wait_for_load_state("networkidle", timeout=8000)
+                except Exception:
+                    pass
 
         time.sleep(1.5)
 
@@ -209,7 +224,6 @@ def refresh_cloudflare(
     target_url: str = TARGET_URL,
     max_wait_sec: int = MAX_WAIT_SEC,
 ) -> bool:
-    # Всегда стартуем с чистого профиля, чтобы не палить старые cookies / localStorage с другого IP
     _reset_profile_dir(PROFILE_DIR)
 
     proxy_cfg = _resolve_browser_proxy()
@@ -267,7 +281,8 @@ def refresh_cloudflare(
                 if c.get("name") and "khmertimeskh.com" in (c.get("domain") or "")
             ]
             chosen = domain_cookies if domain_cookies else [c for c in cookies if c.get("name")]
-            cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in chosen)
+            jar = _dedupe_cookies(chosen)
+            cookie_str = "; ".join(f"{k}={v}" for k, v in jar.items())
             user_agent = page.evaluate("navigator.userAgent") or ""
 
             if not cookie_str:
@@ -281,7 +296,7 @@ def refresh_cloudflare(
                 "CF_COOKIE": cookie_str,
                 "CF_USER_AGENT": user_agent,
             })
-            logging.info(f"✅ Записаны {len(chosen)} cookies и CF_USER_AGENT в {ENV_PATH}")
+            logging.info(f"✅ Записаны {len(jar)} уникальных cookies ({list(jar.keys())}) и CF_USER_AGENT в {ENV_PATH}")
             return True
         finally:
             try:
