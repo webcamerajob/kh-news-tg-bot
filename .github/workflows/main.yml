@@ -2,7 +2,6 @@ name: AI Parse & Post Articles
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Не отменяем текущий прогон, чтобы он успел сохранить posted.json
   cancel-in-progress: false
 
 permissions:
@@ -19,6 +18,8 @@ on:
 env:
   POST_DELAY: 10
   BATCH_LIMIT: 10
+  DISABLE_DIRECT_FALLBACK: "1"
+  CF_MAX_WAIT_SEC: "75"
   EGRESS_PROXY:         ${{ secrets.EGRESS_PROXY }}
   TELEGRAM_TOKEN:       ${{ secrets.TELEGRAM_TOKEN }}
   TELEGRAM_CHANNEL:     ${{ secrets.TELEGRAM_CHANNEL }}
@@ -103,10 +104,16 @@ jobs:
           done
           echo "WARP не поднялся"; exit 1
 
-      - name: "Verify egress IP"
+      - name: Verify egress IP
         run: |
-          echo "Egress IP этого раннера (через WARP):"
-          curl -s --retry 5 --retry-delay 2 --socks5-hostname 127.0.0.1:40000 https://ifconfig.me || true
+          if [ -n "$EGRESS_PROXY" ]; then
+            echo "Egress IP (EGRESS_PROXY):"
+            curl -s --retry 5 --retry-delay 2 --proxy "$EGRESS_PROXY" https://ifconfig.me || true
+          else
+            echo "Egress IP (WARP):"
+            curl -s --retry 5 --retry-delay 2 --socks5-hostname 127.0.0.1:40000 https://ifconfig.me || true
+          fi
+          echo ""
 
       - name: Prepare .env
         run: |
@@ -115,6 +122,7 @@ jobs:
           TELEGRAM_CHANNEL=${{ secrets.TELEGRAM_CHANNEL }}
           TELEGRAM_CHANNEL_2=${{ secrets.TELEGRAM_CHANNEL_2 }}
           EGRESS_PROXY=${{ secrets.EGRESS_PROXY }}
+          DISABLE_DIRECT_FALLBACK=1
           FB_PAGE_ID=${{ secrets.FB_PAGE_ID }}
           FB_PAGE_ACCESS_TOKEN=${{ secrets.FB_PAGE_ACCESS_TOKEN }}
           OPENROUTER_API_KEY=${{ secrets.OPENROUTER_API_KEY }}
@@ -145,16 +153,42 @@ jobs:
 
           if [ "$MAIN_EXIT" -ne 0 ] || grep -q "FETCH_FAILED:true" parser_output.txt; then
             if [ -f refresh_cf.py ]; then
-              echo "⚠️ Прямой запрос не прошёл, обновляем cookies через Patchright + Xvfb..."
-              xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 -u refresh_cf.py
-              REFRESH_EXIT=$?
-              if [ "$REFRESH_EXIT" -eq 0 ]; then
+              REFRESH_OK=0
+              for attempt in 1 2; do
+                echo "⚠️ Попытка refresh_cf.py #${attempt}..."
+                if [ "$attempt" -eq 2 ] && [ -z "$EGRESS_PROXY" ]; then
+                  echo "♻️ Перерегистрируем WARP для нового IP..."
+                  warp-cli --accept-tos disconnect || true
+                  sleep 2
+                  warp-cli --accept-tos registration delete || true
+                  sleep 2
+                  warp-cli --accept-tos registration new || true
+                  warp-cli --accept-tos mode proxy || true
+                  warp-cli --accept-tos proxy port 40000 || true
+                  warp-cli --accept-tos connect || true
+                  for i in {1..6}; do
+                    if warp-cli --accept-tos status | grep -q "Connected"; then break; fi
+                    sleep 2
+                  done
+                  echo "Новый egress IP:"
+                  curl -s --retry 3 --socks5-hostname 127.0.0.1:40000 https://ifconfig.me || true
+                  echo ""
+                fi
+
+                xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 -u refresh_cf.py
+                if [ $? -eq 0 ]; then
+                  REFRESH_OK=1
+                  break
+                fi
+              done
+
+              if [ "$REFRESH_OK" -eq 1 ]; then
                 echo "✅ Cookies обновлены, повторяем main.py..."
                 : > parser_output.txt
                 "${PARSER_CMD[@]}" 2>&1 | tee parser_output.txt
                 MAIN_EXIT=$?
               else
-                echo "::warning::refresh_cf.py не прошёл проверку"
+                echo "::warning::refresh_cf.py не прошёл проверку после 2 попыток"
                 echo "fetched=false" >> $GITHUB_OUTPUT
                 echo "new_articles_found=false" >> $GITHUB_OUTPUT
                 exit 1
@@ -175,16 +209,6 @@ jobs:
           else
             echo "new_articles_found=false" >> $GITHUB_OUTPUT
           fi
-
-      - name: Upload Cloudflare debug artifacts
-        if: failure() && steps.parse_step.outputs.fetched == 'false'
-        uses: actions/upload-artifact@v4
-        with:
-          name: cf-debug-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            cf_debug/cf_debug.png
-            cf_debug/cf_debug.html
-          if-no-files-found: ignore
 
       - name: Run poster
         if: steps.parse_step.outputs.fetched == 'true' && steps.parse_step.outputs.new_articles_found == 'true'
