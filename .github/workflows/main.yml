@@ -54,21 +54,22 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'requirements-*.txt'
 
-      - name: Cache pip & Patchright Chromium
+      - name: Cache pip, apt & Patchright Chromium
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/pip
             ~/.cache/ms-playwright
-          key: ${{ runner.os }}-py312-cf-${{ hashFiles('requirements-parser.txt', 'requirements-poster.txt') }}-patchright-1.64.4
+            /var/cache/apt/archives
+          key: ${{ runner.os }}-py312-cf-${{ hashFiles('requirements-parser.txt', 'requirements-poster.txt', '.github/workflows/*.yml') }}-patchright-1.64.4
           restore-keys: |
-            ${{ runner.os }}-py312-cf-${{ hashFiles('requirements-parser.txt', 'requirements-poster.txt') }}-
+            ${{ runner.os }}-py312-cf-${{ hashFiles('requirements-parser.txt', 'requirements-poster.txt') }}-patchright-1.64.4
             ${{ runner.os }}-py312-cf-
 
       - name: Install FFmpeg & Xvfb
         run: |
           sudo apt-get update -o Acquire::Languages=none -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg xvfb
+          sudo apt-get install -y --no-install-recommends -o Dir::Cache::archives=/var/cache/apt/archives ffmpeg xvfb
 
       - name: Install requirements
         run: |
@@ -78,8 +79,12 @@ jobs:
           if [ -f requirements-poster.txt ]; then pip install --prefer-binary -r requirements-poster.txt; fi
           if [ -f refresh_cf.py ]; then
             pip install --prefer-binary patchright==1.64.4
-            patchright install-deps chromium || true
-            patchright install chromium
+            if [ ! -d "$HOME/.cache/ms-playwright" ] || [ -z "$(ls -A "$HOME/.cache/ms-playwright" 2>/dev/null)" ]; then
+              patchright install-deps chromium || true
+              patchright install chromium
+            else
+              echo "Chromium кеш найден, пропускаем переустановку"
+            fi
           fi
 
       - name: Install & Connect Cloudflare WARP
@@ -89,7 +94,7 @@ jobs:
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-warp.list
           sudo apt-get update -o Acquire::Languages=none -qq
-          sudo apt-get install -y --no-install-recommends cloudflare-warp
+          sudo apt-get install -y --no-install-recommends -o Dir::Cache::archives=/var/cache/apt/archives cloudflare-warp
 
           sudo systemctl start warp-svc
           warp-cli --accept-tos registration new || true
