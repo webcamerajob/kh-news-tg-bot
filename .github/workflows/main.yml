@@ -22,30 +22,30 @@
               echo "⚠️ Обновляем Cloudflare cookies через Patchright + Xvfb..."
               xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 -u refresh_cf.py
               REFRESH_EXIT=$?
-              if [ "$REFRESH_EXIT" -eq 0 ]; then
+              if [ "$REFRESH_EXIT" -eq 0 ] && grep -qE '^CF_COOKIE=.+' .env; then
                 echo "✅ Cookies обновлены, повторяем main.py..."
                 : > parser_output.txt
                 "${PARSER_CMD[@]}" 2>&1 | tee parser_output.txt
                 MAIN_EXIT=$?
               else
                 echo "::warning::refresh_cf.py не прошёл проверку"
-                echo "fetched=false" >> $GITHUB_OUTPUT
-                echo "new_articles_found=false" >> $GITHUB_OUTPUT
+                echo "fetched=false" >> "$GITHUB_OUTPUT"
+                echo "new_articles_found=false" >> "$GITHUB_OUTPUT"
                 exit 1
               fi
             fi
           fi
 
           if [ "$MAIN_EXIT" -ne 0 ] || grep -q "FETCH_FAILED:true" parser_output.txt; then
-            echo "fetched=false" >> $GITHUB_OUTPUT
-            echo "new_articles_found=false" >> $GITHUB_OUTPUT
+            echo "fetched=false" >> "$GITHUB_OUTPUT"
+            echo "new_articles_found=false" >> "$GITHUB_OUTPUT"
             echo "::error::Cloudflare заблокировал запрос даже после обновления cookies"
             exit 1
           fi
 
-          echo "fetched=true" >> $GITHUB_OUTPUT
+          echo "fetched=true" >> "$GITHUB_OUTPUT"
           if grep -q "NEW_ARTICLES_STATUS:true" parser_output.txt; then
-            echo "new_articles_found=true" >> $GITHUB_OUTPUT
+            echo "new_articles_found=true" >> "$GITHUB_OUTPUT"
           else
-            echo "new_articles_found=false" >> $GITHUB_OUTPUT
+            echo "new_articles_found=false" >> "$GITHUB_OUTPUT"
           fi
