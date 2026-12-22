@@ -4,11 +4,12 @@
           set +e
           set -o pipefail
 
+          LIMIT_VAL="${BATCH_LIMIT:-10}"
           PARSER_CMD=(
             python3 main.py
             --base-url "https://www.khmertimeskh.com"
             --slug "national"
-            --limit "$BATCH_LIMIT"
+            --limit "$LIMIT_VAL"
             --lang "ru"
             --posted-state-file articles/posted.json
             --stopwords-file stopwords.txt
@@ -22,7 +23,7 @@
               echo "⚠️ Обновляем Cloudflare cookies через Patchright + Xvfb..."
               xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 -u refresh_cf.py
               REFRESH_EXIT=$?
-              if [ "$REFRESH_EXIT" -eq 0 ] && grep -qE '^CF_COOKIE=.+' .env; then
+              if [ "$REFRESH_EXIT" -eq 0 ]; then
                 echo "✅ Cookies обновлены, повторяем main.py..."
                 : > parser_output.txt
                 "${PARSER_CMD[@]}" 2>&1 | tee parser_output.txt
